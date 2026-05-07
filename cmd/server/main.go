@@ -1,18 +1,22 @@
 // server/main.go
-// Hybrid search: BM25 (keyword) + BGE-M3 semantic, combined with RRF.
-// Usage: go run ./cmd/server
+// Hybrid search (BM25 + BGE-M3) + Groq answer generation.
+// Usage: GROQ_API_KEY=your_key go run ./cmd/server
 package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"math"
+	"net/http"
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/gofiber/fiber/v2"
@@ -22,16 +26,40 @@ import (
 
 const (
 	EMBEDDING_MODEL = "bge-m3"
+	GROQ_MODEL      = "llama-3.1-8b-instant" // fastest Groq model
+	GROQ_API_URL    = "https://api.groq.com/openai/v1/chat/completions"
 	TOP_K           = 5
 	PORT            = ":3000"
+	BM25_K1         = 1.5
+	BM25_B          = 0.75
+	RRF_K           = 60
 
-	// BM25 parameters
-	BM25_K1 = 1.5
-	BM25_B  = 0.75
-
-	// RRF parameter — standard value, rarely needs changing
-	RRF_K = 60
+	// If top BM25 score exceeds this, skip embedding — exact match found
+	BM25_CONFIDENCE_THRESHOLD = 15.0
 )
+
+// ── Embedding cache ───────────────────────────────────────────────────────────
+// Reduces repeated query latency from ~150ms → ~0ms
+
+type EmbeddingCache struct {
+	mu    sync.RWMutex
+	store map[string][]float64
+}
+
+func (c *EmbeddingCache) Get(query string) ([]float64, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	v, ok := c.store[query]
+	return v, ok
+}
+
+func (c *EmbeddingCache) Set(query string, embedding []float64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.store[query] = embedding
+}
+
+var embCache = &EmbeddingCache{store: make(map[string][]float64)}
 
 // ── Data ──────────────────────────────────────────────────────────────────────
 
@@ -42,10 +70,8 @@ type ProductRecord struct {
 }
 
 var (
-	corpus   []string        // raw product text chunks (for BM25)
-	vectorDB []ProductRecord // product chunks + embeddings (for semantic)
-
-	// BM25 index
+	corpus     []string
+	vectorDB   []ProductRecord
 	termDF     map[string]int
 	docTF      []map[string]int
 	docLengths []int
@@ -80,7 +106,6 @@ func buildBM25Index(docs []string) {
 	docTF = make([]map[string]int, len(docs))
 	docLengths = make([]int, len(docs))
 	total := 0
-
 	for i, doc := range docs {
 		tokens := tokenize(doc)
 		docLengths[i] = len(tokens)
@@ -114,23 +139,25 @@ func bm25Score(docIdx int, queryTokens []string) float64 {
 	return score
 }
 
-// bm25Search returns doc indices sorted by BM25 score (best first)
-func bm25Search(query string) []int {
+type rankedDoc struct {
+	idx   int
+	score float64
+}
+
+func bm25Search(query string) ([]int, float64) {
 	tokens := tokenize(query)
-	type scored struct {
-		idx   int
-		score float64
-	}
-	all := make([]scored, len(corpus))
+	all := make([]rankedDoc, len(corpus))
 	for i := range corpus {
-		all[i] = scored{i, bm25Score(i, tokens)}
+		all[i] = rankedDoc{i, bm25Score(i, tokens)}
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].score > all[j].score })
-	ranks := make([]int, len(all))
+
+	topScore := all[0].score
+	ranks := make([]int, len(corpus))
 	for i, s := range all {
-		ranks[s.idx] = i // rank[docID] = position in sorted order
+		ranks[s.idx] = i
 	}
-	return ranks
+	return ranks, topScore
 }
 
 // ── Semantic Search ───────────────────────────────────────────────────────────
@@ -149,78 +176,124 @@ func cosineSimilarity(a, b []float64) float64 {
 	return dot / d
 }
 
-// semanticSearch returns doc indices sorted by cosine similarity (best first)
 func semanticSearch(queryEmbedding []float64) []int {
-	type scored struct {
-		idx   int
-		score float64
-	}
-	all := make([]scored, len(vectorDB))
+	all := make([]rankedDoc, len(vectorDB))
 	for i, r := range vectorDB {
-		all[i] = scored{i, cosineSimilarity(queryEmbedding, r.Embedding)}
+		all[i] = rankedDoc{i, cosineSimilarity(queryEmbedding, r.Embedding)}
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].score > all[j].score })
-	ranks := make([]int, len(all))
+	ranks := make([]int, len(vectorDB))
 	for i, s := range all {
 		ranks[s.idx] = i
 	}
 	return ranks
 }
 
-// ── RRF Fusion ────────────────────────────────────────────────────────────────
-//
-// Reciprocal Rank Fusion combines two ranked lists without needing to
-// normalize scores from different scales (BM25 vs cosine similarity).
-//
-// For each document:   score = 1/(RRF_K + bm25_rank) + 1/(RRF_K + semantic_rank)
-//
-// A document ranked #1 by both methods wins. A document found by only one
-// method still gets a partial boost. RRF_K=60 is the standard default.
+// ── RRF ───────────────────────────────────────────────────────────────────────
 
-func rrfFusion(bm25Ranks, semanticRanks []int, k int) []SearchResult {
+func rrfFusion(bm25Ranks, semanticRanks []int, k int) []string {
 	scores := make([]float64, len(corpus))
-	for docIdx := range corpus {
-		bm25Score := 1.0 / float64(RRF_K+bm25Ranks[docIdx])
-		semScore := 1.0 / float64(RRF_K+semanticRanks[docIdx])
-		scores[docIdx] = bm25Score + semScore
-	}
-
-	type scored struct {
-		idx   int
-		score float64
-	}
-	all := make([]scored, len(corpus))
 	for i := range corpus {
-		all[i] = scored{i, scores[i]}
+		scores[i] = 1.0/float64(RRF_K+bm25Ranks[i]) +
+			1.0/float64(RRF_K+semanticRanks[i])
+	}
+	all := make([]rankedDoc, len(corpus))
+	for i := range corpus {
+		all[i] = rankedDoc{i, scores[i]}
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].score > all[j].score })
-
 	if k > len(all) {
 		k = len(all)
 	}
-	results := make([]SearchResult, k)
+	result := make([]string, k)
 	for i := 0; i < k; i++ {
-		results[i] = SearchResult{
-			Rank:     i + 1,
-			RRFScore: math.Round(all[i].score*100000) / 100000,
-			Content:  corpus[all[i].idx],
-		}
+		result[i] = corpus[all[i].idx]
 	}
-	return results
+	return result
 }
 
-// ── Response types ────────────────────────────────────────────────────────────
-
-type SearchResult struct {
-	Rank     int     `json:"rank"`
-	RRFScore float64 `json:"rrf_score"`
-	Content  string  `json:"content"`
+func bm25TopK(ranks []int, k int) []string {
+	type ir struct{ idx, rank int }
+	all := make([]ir, len(corpus))
+	for i, r := range ranks {
+		all[i] = ir{i, r}
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].rank < all[j].rank })
+	if k > len(all) {
+		k = len(all)
+	}
+	result := make([]string, k)
+	for i := 0; i < k; i++ {
+		result[i] = corpus[all[i].idx]
+	}
+	return result
 }
 
-type SearchResponse struct {
-	Query   string         `json:"query"`
-	Mode    string         `json:"mode"` // "hybrid", "bm25_only"
-	Results []SearchResult `json:"results"`
+// ── Groq API ──────────────────────────────────────────────────────────────────
+
+type groqMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type groqRequest struct {
+	Model       string        `json:"model"`
+	Messages    []groqMessage `json:"messages"`
+	MaxTokens   int           `json:"max_tokens"`
+	Temperature float64       `json:"temperature"`
+}
+
+type groqResponse struct {
+	Choices []struct {
+		Message groqMessage `json:"message"`
+	} `json:"choices"`
+}
+
+func callGroq(apiKey, query string, chunks []string) (string, error) {
+	// Build context from retrieved chunks
+	var ctx strings.Builder
+	for i, chunk := range chunks {
+		ctx.WriteString(fmt.Sprintf("[পণ্য %d]\n%s\n\n", i+1, chunk))
+	}
+
+	systemPrompt := `তুমি একজন বাংলাদেশি ই-কমার্স বিক্রয় প্রতিনিধি। 
+নিচের পণ্যের তথ্য ব্যবহার করে গ্রাহকের প্রশ্নের উত্তর দাও।
+শুধুমাত্র প্রদত্ত তথ্যের উপর ভিত্তি করে সংক্ষিপ্ত ও সহায়ক উত্তর দাও।
+তথ্য না থাকলে বিনয়ের সাথে জানাও।`
+
+	userPrompt := fmt.Sprintf("পণ্যের তথ্য:\n%s\nপ্রশ্ন: %s", ctx.String(), query)
+
+	body, _ := json.Marshal(groqRequest{
+		Model: GROQ_MODEL,
+		Messages: []groqMessage{
+			{Role: "system", Content: systemPrompt},
+			{Role: "user", Content: userPrompt},
+		},
+		MaxTokens:   300,
+		Temperature: 0.3,
+	})
+
+	req, _ := http.NewRequest("POST", GROQ_API_URL, bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	respBody, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("groq error %d: %s", resp.StatusCode, string(respBody))
+	}
+
+	var groqResp groqResponse
+	json.Unmarshal(respBody, &groqResp)
+	if len(groqResp.Choices) == 0 {
+		return "", fmt.Errorf("empty response from Groq")
+	}
+	return groqResp.Choices[0].Message.Content, nil
 }
 
 // ── Loaders ───────────────────────────────────────────────────────────────────
@@ -231,11 +304,9 @@ func loadCorpus(path string) error {
 		return err
 	}
 	defer f.Close()
-
 	var cur strings.Builder
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
-
 	for scanner.Scan() {
 		line := scanner.Text()
 		if strings.TrimSpace(line) == "" {
@@ -253,127 +324,130 @@ func loadCorpus(path string) error {
 	return scanner.Err()
 }
 
-func loadVectorDB(path string) error {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(data, &vectorDB)
-}
-
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 func main() {
-	// Load corpus for BM25
+	groqAPIKey := os.Getenv("GROQ_API_KEY")
+	if groqAPIKey == "" {
+		log.Fatal("❌ GROQ_API_KEY environment variable not set\n" +
+			"   Get a free key at https://console.groq.com\n" +
+			"   Run: GROQ_API_KEY=your_key go run ./cmd/server")
+	}
+
 	fmt.Println("📦 Loading Knowledge_Bank.txt...")
 	if err := loadCorpus("Knowledge_Bank.txt"); err != nil {
 		log.Fatalf("❌ %v", err)
 	}
-	fmt.Printf("✅ %d products loaded\n", len(corpus))
 
-	// Build BM25 index
 	fmt.Println("🔨 Building BM25 index...")
 	buildBM25Index(corpus)
-	fmt.Printf("✅ BM25 ready — %d unique terms\n", len(termDF))
+	fmt.Printf("✅ %d products, %d unique terms\n", len(corpus), len(termDF))
 
-	// Load vector DB for semantic search (optional)
 	semanticReady := false
 	fmt.Println("📦 Loading vector_db.json...")
-	if err := loadVectorDB("vector_db.json"); err != nil {
-		fmt.Println("⚠️  vector_db.json not found — running BM25-only mode")
-		fmt.Println("   Run indexer to enable hybrid search: go run ./cmd/indexer")
+	data, err := os.ReadFile("vector_db.json")
+	if err == nil {
+		if json.Unmarshal(data, &vectorDB) == nil {
+			semanticReady = true
+			fmt.Printf("✅ %d embeddings loaded — hybrid mode active\n", len(vectorDB))
+		}
 	} else {
-		fmt.Printf("✅ %d embeddings loaded — hybrid mode active\n", len(vectorDB))
-		semanticReady = true
+		fmt.Println("⚠️  No vector_db.json — BM25-only mode")
 	}
 
-	// Connect to Ollama (only needed for embedding queries in hybrid mode)
 	var ollamaClient *api.Client
 	if semanticReady {
-		client, err := api.ClientFromEnvironment()
-		if err != nil {
-			fmt.Println("⚠️  Cannot connect to Ollama — falling back to BM25-only")
-			semanticReady = false
+		if c, err := api.ClientFromEnvironment(); err == nil {
+			ollamaClient = c
 		} else {
-			ollamaClient = client
+			fmt.Println("⚠️  Ollama not available — BM25-only mode")
+			semanticReady = false
 		}
 	}
 
 	app := fiber.New()
 	app.Use(logger.New())
 
+	// /search — retrieval only (for debugging)
 	app.Post("/search", func(c *fiber.Ctx) error {
-		query := strings.TrimSpace(c.FormValue("query"))
+		query := extractQuery(c)
 		if query == "" {
-			var body map[string]string
-			c.BodyParser(&body)
-			query = strings.TrimSpace(body["query"])
+			return c.Status(400).JSON(fiber.Map{"error": "query is required"})
 		}
+		chunks, mode := retrieve(query, semanticReady, ollamaClient)
+		return c.JSON(fiber.Map{"query": query, "mode": mode, "results": chunks})
+	})
+
+	// /ask — retrieval + Groq answer
+	app.Post("/ask", func(c *fiber.Ctx) error {
+		query := extractQuery(c)
 		if query == "" {
 			return c.Status(400).JSON(fiber.Map{"error": "query is required"})
 		}
 
-		// ── BM25 ranking ──────────────────────────────────────────────────
-		bm25Ranks := bm25Search(query)
-
-		// ── Semantic ranking (if available) ───────────────────────────────
-		if !semanticReady {
-			// BM25 only — still return useful results
-			results := bm25OnlyResults(bm25Ranks, TOP_K)
-			return c.JSON(SearchResponse{Query: query, Mode: "bm25_only", Results: results})
+		chunks, mode := retrieve(query, semanticReady, ollamaClient)
+		answer, err := callGroq(groqAPIKey, query, chunks)
+		if err != nil {
+			return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 		}
 
-		embResp, err := ollamaClient.Embeddings(context.Background(), &api.EmbeddingRequest{
+		return c.JSON(fiber.Map{
+			"query":  query,
+			"mode":   mode,
+			"answer": answer,
+		})
+	})
+
+	fmt.Printf("\n🚀 Server on http://localhost%s\n", PORT)
+	fmt.Println(`   curl -X POST http://localhost:3000/ask -d '{"query":"জৈব সার এর দাম কত?"}'`)
+	log.Fatal(app.Listen(PORT))
+}
+
+// retrieve runs hybrid or BM25-only search and returns top chunks + mode label.
+// Implements two latency optimizations:
+//  1. Embedding cache — repeated queries skip the Ollama call
+//  2. BM25 confidence bypass — exact matches skip embedding entirely
+func retrieve(query string, semanticReady bool, ollamaClient *api.Client) ([]string, string) {
+	bm25Ranks, topBM25Score := bm25Search(query)
+
+	if !semanticReady || ollamaClient == nil {
+		return bm25TopK(bm25Ranks, TOP_K), "bm25_only"
+	}
+
+	// Optimization 2: skip embedding if BM25 already has a strong exact match
+	if topBM25Score >= BM25_CONFIDENCE_THRESHOLD {
+		return bm25TopK(bm25Ranks, TOP_K), "bm25_confident"
+	}
+
+	// Optimization 1: reuse cached embedding for repeated queries
+	embedding, cached := embCache.Get(query)
+	if !cached {
+		resp, err := ollamaClient.Embeddings(context.Background(), &api.EmbeddingRequest{
 			Model:  EMBEDDING_MODEL,
 			Prompt: query,
 		})
 		if err != nil {
-			// Graceful fallback to BM25 if Ollama hiccups
-			results := bm25OnlyResults(bm25Ranks, TOP_K)
-			return c.JSON(SearchResponse{Query: query, Mode: "bm25_only", Results: results})
+			// Graceful fallback
+			return bm25TopK(bm25Ranks, TOP_K), "bm25_only"
 		}
+		embedding = resp.Embedding
+		embCache.Set(query, embedding)
+	}
 
-		semanticRanks := semanticSearch(embResp.Embedding)
-
-		// ── RRF fusion ────────────────────────────────────────────────────
-		results := rrfFusion(bm25Ranks, semanticRanks, TOP_K)
-		return c.JSON(SearchResponse{Query: query, Mode: "hybrid", Results: results})
-	})
-
-	app.Get("/stats", func(c *fiber.Ctx) error {
-		return c.JSON(fiber.Map{
-			"products":        len(corpus),
-			"unique_terms":    len(termDF),
-			"semantic_ready":  semanticReady,
-			"embedding_model": EMBEDDING_MODEL,
-		})
-	})
-
-	fmt.Printf("\n🚀 Hybrid search on http://localhost%s\n", PORT)
-	fmt.Println(`   curl -X POST http://localhost:3000/search -d '{"query":"গরমে পরার জন্য কী কিনব?"}'`)
-	log.Fatal(app.Listen(PORT))
+	semanticRanks := semanticSearch(embedding)
+	mode := "hybrid"
+	if cached {
+		mode = "hybrid_cached"
+	}
+	return rrfFusion(bm25Ranks, semanticRanks, TOP_K), mode
 }
 
-// bm25OnlyResults converts BM25 rank array to SearchResult slice
-func bm25OnlyResults(ranks []int, k int) []SearchResult {
-	type idxRank struct {
-		idx  int
-		rank int
+func extractQuery(c *fiber.Ctx) string {
+	q := strings.TrimSpace(c.FormValue("query"))
+	if q == "" {
+		var body map[string]string
+		c.BodyParser(&body)
+		q = strings.TrimSpace(body["query"])
 	}
-	all := make([]idxRank, len(corpus))
-	for i, r := range ranks {
-		all[i] = idxRank{i, r}
-	}
-	sort.Slice(all, func(i, j int) bool { return all[i].rank < all[j].rank })
-	if k > len(all) {
-		k = len(all)
-	}
-	results := make([]SearchResult, k)
-	for i := 0; i < k; i++ {
-		results[i] = SearchResult{
-			Rank:    i + 1,
-			Content: corpus[all[i].idx],
-		}
-	}
-	return results
+	return q
 }
